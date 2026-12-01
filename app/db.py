@@ -42,36 +42,64 @@ class Store:
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
+    def _read_snapshot(self, conn, row):
+        """在读事务内取一个批次的一致性快照（批号 + 状态 + 债券）。"""
+        bonds = conn.execute(
+            "SELECT name, c1, c2, c3, c4, bid, ask FROM bonds"
+            " WHERE batch_id = ? ORDER BY idx",
+            (row["id"],),
+        ).fetchall()
+        return {
+            "id": row["id"],
+            "created_at": row["created_at"],
+            "status": row["status"],
+            "bonds": [
+                {
+                    "name": b["name"],
+                    "cfs": [b["c1"], b["c2"], b["c3"], b["c4"]],
+                    "bid": b["bid"],
+                    "ask": b["ask"],
+                }
+                for b in bonds
+            ],
+        }
+
     def active_batch(self):
         """当前生效批的一致性快照（批号 + 债券），无生效批时返回 None。"""
         conn = self._connect()
         try:
             conn.execute("BEGIN")
             row = conn.execute(
-                "SELECT id, created_at FROM batches WHERE status = 'active'"
+                "SELECT id, created_at, status FROM batches WHERE status = 'active'"
             ).fetchone()
             if row is None:
                 conn.rollback()
                 return None
-            bonds = conn.execute(
-                "SELECT name, c1, c2, c3, c4, bid, ask FROM bonds"
-                " WHERE batch_id = ? ORDER BY idx",
-                (row["id"],),
-            ).fetchall()
+            snap = self._read_snapshot(conn, row)
             conn.commit()  # 读事务结束；快照内部必然一致
-            return {
-                "id": row["id"],
-                "created_at": row["created_at"],
-                "bonds": [
-                    {
-                        "name": b["name"],
-                        "cfs": [b["c1"], b["c2"], b["c3"], b["c4"]],
-                        "bid": b["bid"],
-                        "ask": b["ask"],
-                    }
-                    for b in bonds
-                ],
-            }
+            return snap
+        finally:
+            conn.close()
+
+    def get_batch(self, batch_id):
+        """按批号取任意状态批次的快照（验单用，superseded 旧批亦可查）。
+
+        批次只增不改不删，因此换批后旧估值单仍可凭批号验算；
+        批号不存在时返回 None。
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT id, created_at, status FROM batches WHERE id = ?",
+                (batch_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            snap = self._read_snapshot(conn, row)
+            conn.commit()
+            return snap
         finally:
             conn.close()
 

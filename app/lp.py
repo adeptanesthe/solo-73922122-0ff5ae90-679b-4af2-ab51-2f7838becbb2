@@ -79,17 +79,63 @@ def feasible(bonds):
     return bool(vertices(build_constraints(bonds)))
 
 
+def _certificate(cons, target, d_star, n=N_YEARS):
+    """最优顶点处的非负对偶权重（Farkas 证书）。
+
+    在 d_star 处取等的约束中找 w_i >= 0 使 sum w_i a_i = target；
+    于是对任意可行 d 有 target·d = sum w_i (a_i·d) <= sum w_i b_i，
+    即把原有报价与贴现约束合成为目标方向的界值不等式。
+
+    返回 {约束下标: Fraction 权重}（只保留正权重，至多 n 个）；
+    target 为零向量时返回空 dict（零组合任何可行曲线都最优）。
+    由 LP 最优性的 KKT 条件这样的权重必然存在（Carathéodory：
+    n 维空间里至多 n 个取等约束即可表出 target，其余补零），
+    找不到只能说明内部错误。
+    """
+    if all(t == 0 for t in target):
+        return {}
+    tight = [
+        i for i, (a, b) in enumerate(cons)
+        if sum(ai * di for ai, di in zip(a, d_star)) == b
+    ]
+    # 多条约束同时取等（退化顶点）时 tight 多于 n 条，逐组试探即可。
+    for combo in combinations(tight, n):
+        A_T = [list(col) for col in zip(*(cons[i][0] for i in combo))]
+        w = _solve_square(A_T, list(target))
+        if w is not None and all(x >= 0 for x in w):
+            return {i: x for i, x in zip(combo, w) if x > 0}
+    raise AssertionError("最优顶点处未找到非负权重组合（内部错误）")
+
+
+def pv_bounds_certified(bonds, portfolio):
+    """精确上下界 + 达到曲线 + 非负对偶权重，一次顶点枚举全部算好。
+
+    返回 ((lo_v, lo_c, lo_w), (hi_v, hi_c, hi_w))；无可行曲线时返回 None。
+      lo_w: 非负权重，把约束合成为 -p·d <= -lo_v（即 p·d >= lo_v）
+      hi_w: 非负权重，把约束合成为  p·d <=  hi_v
+    权重下标对应 build_constraints(bonds) 的约束顺序。
+    """
+    cons = build_constraints(bonds)
+    verts = vertices(cons)
+    if not verts:
+        return None
+    p = [Fraction(v) for v in portfolio]
+    scored = [(sum(pi * di for pi, di in zip(p, v)), v) for v in verts]
+    lo_v, lo_c = min(scored, key=lambda t: t[0])
+    hi_v, hi_c = max(scored, key=lambda t: t[0])
+    lo_w = _certificate(cons, [-pi for pi in p], lo_c)
+    hi_w = _certificate(cons, p, hi_c)
+    return (lo_v, lo_c, lo_w), (hi_v, hi_c, hi_w)
+
+
 def pv_bounds(bonds, portfolio):
     """组合现值的精确上下界。
 
     返回 ((下界值, 达到下界的曲线), (上界值, 达到上界的曲线))；
     无可行曲线时返回 None。值与曲线分量均为 Fraction（单位：分）。
     """
-    verts = vertices(build_constraints(bonds))
-    if not verts:
+    res = pv_bounds_certified(bonds, portfolio)
+    if res is None:
         return None
-    p = [Fraction(v) for v in portfolio]
-    scored = [(sum(pi * di for pi, di in zip(p, v)), v) for v in verts]
-    lo = min(scored, key=lambda t: t[0])
-    hi = max(scored, key=lambda t: t[0])
-    return lo, hi
+    (lo_v, lo_c, _), (hi_v, hi_c, _) = res
+    return (lo_v, lo_c), (hi_v, hi_c)

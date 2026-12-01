@@ -11,7 +11,14 @@ from pathlib import Path
 from flask import Flask, jsonify, render_template, request
 
 from db import Store
-from lp import N_YEARS, feasible, pv_bounds
+from lp import N_YEARS, feasible
+from proof import (
+    KIND as PROOF_KIND,
+    VERSION as PROOF_VERSION,
+    build_proof,
+    same_bonds,
+    verify_bounds,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 SAMPLES_DIR = Path(os.environ.get("SAMPLES_DIR", BASE_DIR.parent / "samples"))
@@ -86,6 +93,25 @@ def _bound_json(value, curve):
     }
 
 
+def _parse_proof_envelope(payload):
+    """校验估值证明的外壳结构；不合法时抛 ValueError(中文说明)。
+
+    证明里的 bonds/flows 复用报价与组合的既有校验（键名恰好一致）。
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("请求体须为 JSON 对象（估值证明）")
+    if payload.get("kind") != PROOF_KIND or payload.get("version") != PROOF_VERSION:
+        raise ValueError("不是本系统出具的估值证明（kind/version 不符）")
+    batch_id = payload.get("batch_id")
+    if not _is_int(batch_id) or batch_id < 1:
+        raise ValueError("证明的 batch_id 须为正整数")
+    bonds = parse_bonds(payload)      # 证明所附债券明细
+    flows = parse_portfolio(payload)  # 证明所附组合现金流
+    if not isinstance(payload.get("lower"), dict) or not isinstance(payload.get("upper"), dict):
+        raise ValueError("证明须含 lower/upper 两端对象")
+    return batch_id, bonds, flows, payload["lower"], payload["upper"]
+
+
 def create_app(db_path=None, samples_dir=None, seed=True):
     app = Flask(__name__)
     db_path = db_path or os.environ.get(
@@ -152,15 +178,57 @@ def create_app(db_path=None, samples_dir=None, seed=True):
         snap = store.active_batch()  # 同一读事务快照：上下界必属同一批
         if snap is None:
             return jsonify({"ok": False, "error": "当前无生效报价，请先载入一批报价。"}), 409
-        res = pv_bounds([(b["cfs"], b["bid"], b["ask"]) for b in snap["bonds"]], flows)
-        if res is None:  # 启用前已校验可行性，正常不会走到这里
+        built = build_proof(snap["id"], snap["created_at"], snap["bonds"], flows)
+        if built is None:  # 启用前已校验可行性，正常不会走到这里
             return jsonify({"ok": False, "error": "生效报价无可行曲线"}), 500
-        (lo_v, lo_c), (hi_v, hi_c) = res
+        proof, (lo_v, lo_c), (hi_v, hi_c) = built
         return jsonify({
             "ok": True,
             "batch_id": snap["id"],
             "lower": _bound_json(lo_v, lo_c),
             "upper": _bound_json(hi_v, hi_c),
+            "proof": proof,  # 可独立验算的 JSON 证明，随估值单一并发给复核员
+        })
+
+    @app.post("/api/verify")
+    def api_verify():
+        """验单：用 SQLite 中的原批报价独立验算估值证明（不重新求极值）。"""
+        try:
+            batch_id, bonds, flows, lower, upper = _parse_proof_envelope(
+                request.get_json(force=True, silent=True)
+            )
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        snap = store.get_batch(batch_id)  # superseded 旧批也在库中，换批后仍可验旧单
+        if snap is None:
+            return jsonify({
+                "ok": False,
+                "error": f"原批找不到：SQLite 中不存在批号 #{batch_id}，拒绝验单。",
+            }), 404
+        if not same_bonds(snap["bonds"], bonds):
+            return jsonify({
+                "ok": False,
+                "error": f"批号 #{batch_id} 的债券明细与证明所附不符（同号异价），拒绝验单。",
+            }), 409
+        try:
+            err = verify_bounds(
+                [(b["cfs"], b["bid"], b["ask"]) for b in snap["bonds"]],
+                flows, lower, upper,
+            )
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        if err is not None:
+            return jsonify({"ok": False, "error": "验算未通过：" + err}), 422
+        status_cn = "当前生效" if snap["status"] == "active" else "已换批的旧批"
+        return jsonify({
+            "ok": True,
+            "batch_id": batch_id,
+            "batch_status": snap["status"],
+            "message": (
+                f"验单通过：批号 #{batch_id}（{status_cn}，{len(snap['bonds'])} 只债券"
+                f"与证明一致）；下界 {lower['value_exact']} 分、上界 {upper['value_exact']} 分，"
+                "两端曲线可行性与非负权重合成均已用原批报价精确验算，未重新求极值。"
+            ),
         })
 
     return app

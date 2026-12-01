@@ -86,6 +86,25 @@
     </div>
     <button id="btnValue" class="primary">估值</button>
     <div id="valResult" class="result"></div>
+    <div id="proofBox" style="display:none; margin-top:10px;">
+      <div class="btns">
+        <button id="btnCopyProof">复制证明 JSON</button>
+        <button id="btnToggleProof">查看 / 隐藏证明</button>
+      </div>
+      <textarea id="proofText" rows="10" readonly spellcheck="false" style="display:none;"></textarea>
+      <div class="dim" id="proofHint">证明含批号、债券明细、组合现金流与两端证书，可发给复核员独立验单。</div>
+    </div>
+  </section>
+
+  <section id="panel-verify" style="grid-column:1 / -1;">
+    <h2>复核验单（粘贴估值证明 JSON，用库中原批独立验算）</h2>
+    <textarea id="proofInput" rows="10" spellcheck="false"
+      placeholder='粘贴估值时复制的证明 JSON（{"kind":"bond-pv-proof", ...}）'></textarea>
+    <div class="btns">
+      <button id="btnVerify" class="primary">验单</button>
+      <button id="btnFillLast">填入上次估值证明</button>
+    </div>
+    <div id="verifyResult" class="result"></div>
   </section>
 </main>
 
@@ -146,6 +165,8 @@ $("btnSubmitQuotes").onclick = async () => {
   }
 };
 
+let lastProof = null;  // 最近一次估值的证明，供复制 / 验单面板复用
+
 $("btnValue").onclick = async () => {
   const flows = [];
   for (const id of ["f1","f2","f3","f4"]) {
@@ -165,6 +186,46 @@ $("btnValue").onclick = async () => {
   show($("valResult"), true,
     "批号 #" + data.batch_id + "（两个端点同属该批）\n" +
     line("下界", data.lower) + "\n" + line("上界", data.upper));
+  // 估值单证明：可复制发给复核员，也可在下方验单面板粘贴验算
+  lastProof = data.proof;
+  $("proofText").value = JSON.stringify(data.proof, null, 2);
+  $("proofBox").style.display = "block";
+};
+
+$("btnCopyProof").onclick = async () => {
+  if (!lastProof) return;
+  const text = JSON.stringify(lastProof, null, 2);
+  try {
+    await navigator.clipboard.writeText(text);
+    $("proofHint").textContent = "证明已复制到剪贴板，可发给复核员。";
+  } catch (e) {
+    $("proofText").style.display = "block";
+    $("proofText").select();
+    document.execCommand("copy");
+    $("proofHint").textContent = "证明已复制到剪贴板，可发给复核员。";
+  }
+};
+
+$("btnToggleProof").onclick = () => {
+  const t = $("proofText");
+  t.style.display = t.style.display === "none" ? "block" : "none";
+};
+
+$("btnFillLast").onclick = () => {
+  if (lastProof) $("proofInput").value = JSON.stringify(lastProof, null, 2);
+};
+
+$("btnVerify").onclick = async () => {
+  let payload;
+  try { payload = JSON.parse($("proofInput").value); }
+  catch (e) { show($("verifyResult"), false, "JSON 解析失败：" + e.message); return; }
+  const r = await fetch("/api/verify", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload),
+  });
+  const data = await r.json();
+  show($("verifyResult"), data.ok,
+       data.ok ? data.message : "（HTTP " + r.status + "）" + data.error);
 };
 
 $("quotesText").value = SAMPLE;
